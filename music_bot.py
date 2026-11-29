@@ -33,7 +33,6 @@ def sanitize_filename(name: str) -> str:
 def pick_best_stream_url(track_data: Dict[str, Any]) -> Optional[str]:
     urls = track_data.get("downloadUrl") or track_data.get("download_url") or []
     if isinstance(urls, list) and urls:
-        # High bitrate first if available
         for preferred in ("320kbps", "160kbps", "96kbps", "48kbps"):
             for item in urls:
                 if isinstance(item, dict) and item.get("quality") == preferred and item.get("url"):
@@ -71,17 +70,19 @@ def pick_artists(track_data: Dict[str, Any]) -> str:
     return "Unknown Artist"
 
 
-def normalize_song(raw: Dict[str, Any], language: str = "Tamil") -> Optional[Dict[str, Any]]:
+def normalize_song(raw: Dict[str, Any], default_language: str = "Tamil") -> Optional[Dict[str, Any]]:
     stream_url = pick_best_stream_url(raw)
     if not stream_url:
         return None
     title = raw.get("name") or raw.get("title") or "Unknown Track"
     song_id = str(raw.get("id") or title)
+    raw_lang = (raw.get("language") or "").strip()
+    lang_display = raw_lang.title() if raw_lang else (default_language.title() if default_language else "General")
     return {
         "id": song_id,
         "title": title,
         "artist": pick_artists(raw),
-        "language": (raw.get("language") or language or "Tamil").title(),
+        "language": lang_display,
         "url": stream_url,
         "cover": pick_cover_image(raw),
     }
@@ -90,74 +91,128 @@ def normalize_song(raw: Dict[str, Any], language: str = "Tamil") -> Optional[Dic
 class JioSaavnClient:
     def __init__(self, base_url: str = SAAVN_API_BASE):
         self.base_url = base_url.rstrip("/")
+        self.alt_bases = [
+            self.base_url,
+            "https://jiosaavn-api-privatecvc2.vercel.app",
+            "https://saavn.me",
+        ]
 
-    async def search_songs(self, query: str, language: str = "Tamil", limit: int = 8) -> List[Dict[str, Any]]:
-        search_term = f"{query} {language}".strip() if language else query
-        params = {"query": search_term, "limit": limit}
+    def _extract_raw_items(self, payload: Any) -> List[Dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return []
+        data = payload.get("data")
+        if isinstance(data, dict):
+            for key in ("results", "songs"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return [x for x in val if isinstance(x, dict)]
+                if isinstance(val, dict) and isinstance(val.get("results"), list):
+                    return [x for x in val["results"] if isinstance(x, dict)]
+        elif isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)]
+
+        for key in ("results", "songs"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+        return []
+
+    async def _fetch_from_endpoints(self, paths_and_params: List[tuple[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
         timeout = aiohttp.ClientTimeout(total=12)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(f"{self.base_url}/search/songs", params=params) as resp:
-                    if resp.status != 200:
-                        return []
-                    data = await resp.json()
-        except Exception:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for base in self.alt_bases:
+                b = base.rstrip("/")
+                for path, params in paths_and_params:
+                    clean_path = path if path.startswith("/") else f"/{path}"
+                    url = f"{b}{clean_path}"
+                    if b.endswith("/api") and clean_path.startswith("/api/"):
+                        url = f"{b}{clean_path[4:]}"
+                    try:
+                        async with session.get(url, params=params) as resp:
+                            if resp.status != 200:
+                                continue
+                            data = await resp.json(content_type=None)
+                            items = self._extract_raw_items(data)
+                            if items:
+                                return items
+                    except Exception:
+                        continue
+        return []
+
+    async def search_by_name(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """Searches purely by entered song name without strict language filtering."""
+        clean_query = query.strip()
+        if not clean_query:
             return []
 
-        results = []
-        raw_list = (
-            ((data.get("data") or {}).get("results"))
-            or data.get("results")
-            or []
-        )
+        attempts = [
+            ("/api/search/songs", {"query": clean_query, "limit": limit * 2}),
+            ("/search/songs", {"query": clean_query, "limit": limit * 2}),
+            ("/result.php", {"q": clean_query, "_format": "json", "n": limit * 2}),
+        ]
+        raw_list = await self._fetch_from_endpoints(attempts)
+
+        results: List[Dict[str, Any]] = []
+        seen_urls = set()
         for item in raw_list:
-            if not isinstance(item, dict):
+            song = normalize_song(item, default_language="General")
+            if not song or song["url"] in seen_urls:
                 continue
-            item_lang = (item.get("language") or "").lower()
-            if language and item_lang and language.lower() not in item_lang:
-                continue
-            song = normalize_song(item, language=language)
-            if song:
-                results.append(song)
+            seen_urls.add(song["url"])
+            results.append(song)
             if len(results) >= limit:
                 break
-
-        # Fallback without strict language filter if empty
-        if not results and isinstance(raw_list, list):
-            for item in raw_list:
-                if isinstance(item, dict):
-                    song = normalize_song(item, language=language)
-                    if song:
-                        results.append(song)
-                if len(results) >= limit:
-                    break
         return results
 
-    async def get_related_songs(self, song: Dict[str, Any], limit: int = 6) -> List[Dict[str, Any]]:
+    async def get_related_songs_by_language(
+        self, song: Dict[str, Any], language: str = "Tamil", limit: int = 8
+    ) -> List[Dict[str, Any]]:
+        """Finds related next tracks matching the selected language."""
+        target_lang = (language or song.get("language") or "Tamil").strip()
         song_id = song.get("id")
-        timeout = aiohttp.ClientTimeout(total=12)
-        if song_id:
-            try:
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(f"{self.base_url}/songs/{song_id}/suggestions", params={"limit": limit}) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            raw_list = data.get("data") or data.get("results") or []
-                            out = []
-                            for item in raw_list:
-                                if isinstance(item, dict):
-                                    s = normalize_song(item, language=song.get("language", "Tamil"))
-                                    if s and s["id"] != song_id:
-                                        out.append(s)
-                            if out:
-                                return out
-            except Exception:
-                pass
+        candidates: List[Dict[str, Any]] = []
 
-        # Fallback: search by artist + language
-        fallback_query = f"{song.get('artist', '')} {song.get('language', 'Tamil')}".strip()
-        candidates = await self.search_songs(fallback_query, language=song.get("language", "Tamil"), limit=limit + 2)
-        return [c for c in candidates if c["id"] != song.get("id")]
+        if song_id:
+            sugg_raw = await self._fetch_from_endpoints([
+                (f"/api/songs/{song_id}/suggestions", {"limit": limit * 2}),
+                (f"/songs/{song_id}/suggestions", {"limit": limit * 2}),
+            ])
+            for item in sugg_raw:
+                s = normalize_song(item, default_language=target_lang)
+                if s and s["id"] != song_id:
+                    candidates.append(s)
+
+        lang_queries = [
+            f"{target_lang} hits",
+            f"{target_lang} melody",
+            f"{song.get('artist', '')} {target_lang}".strip(),
+            target_lang,
+        ]
+        for q in lang_queries:
+            if not q.strip():
+                continue
+            raw_list = await self._fetch_from_endpoints([
+                ("/api/search/songs", {"query": q.strip(), "limit": limit * 2}),
+                ("/search/songs", {"query": q.strip(), "limit": limit * 2}),
+            ])
+            for item in raw_list:
+                s = normalize_song(item, default_language=target_lang)
+                if not s or s["id"] == song_id:
+                    continue
+                item_lang = (item.get("language") or "").lower()
+                if not item_lang or target_lang.lower() in item_lang:
+                    candidates.append(s)
+            if len(candidates) >= limit:
+                break
+
+        unique: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for c in candidates:
+            cid = c.get("id")
+            if cid and cid not in seen_ids:
+                seen_ids.add(cid)
+                unique.append(c)
+        return unique[:limit]
 
 
 saavn = JioSaavnClient()
@@ -185,7 +240,9 @@ class UserPlaylistStorage:
             return None
         return int(match.group(1))
 
-    async def load_latest_user_playlist(self, guild: Optional[discord.Guild], user: discord.abc.User) -> tuple[int, List[Dict[str, Any]]]:
+    async def load_latest_user_playlist(
+        self, guild: Optional[discord.Guild], user: discord.abc.User
+    ) -> tuple[int, List[Dict[str, Any]]]:
         channel = self.get_music_channel(guild)
         if not channel:
             return 0, []
@@ -228,7 +285,6 @@ class UserPlaylistStorage:
         prefix = sanitize_filename(user.name)
         last_num, existing_songs = await self.load_latest_user_playlist(guild, user)
 
-        # Avoid duplicate song IDs while preserving order
         filtered = [s for s in existing_songs if s.get("id") != song.get("id")]
         filtered.append(song)
 
@@ -267,18 +323,31 @@ class GuildPlayer:
         self.shuffle: bool = False
         self.repeat: bool = False
         self.panel_message: Optional[discord.Message] = None
-        self._skip_votes_or_manual: bool = False
+        self._skip_flag: bool = False
+        self._stopped_manually: bool = False
 
     def build_embed(self) -> discord.Embed:
         if not self.current:
+            status_text = (
+                "⏹️ Player நிறுத்தப்பட்டு Voice Channel-லிருந்து Disconnect ஆகிவிட்டது."
+                if self._stopped_manually
+                else (
+                    f"Auto-play Language: **{self.language}**\n"
+                    "கீழே உள்ள **🔍 Search** பட்டன் மூலம் எந்தப் பாட்டுப் பேரையும் தேடி பிளே செய்யுங்கள்!"
+                )
+            )
             return discord.Embed(
                 title="🎵 SA Music Player",
-                description="இப்போ எந்தப் பாட்டும் பிளே ஆகவில்லை. கீழே உள்ள **Search** பட்டன் மூலம் பாட்டைத் தேடுங்க!",
-                color=0x3B82F6,
+                description=status_text,
+                color=0xEF4444 if self._stopped_manually else 0x3B82F6,
             )
         embed = discord.Embed(
             title="🎶 Now Playing",
-            description=f"**[{self.current['title']}]({self.current['url']})**\n👤 **Artist:** {self.current['artist']}\n🌐 **Language:** {self.current.get('language', self.language)}",
+            description=(
+                f"**[{self.current['title']}]({self.current['url']})**\n"
+                f"👤 **Artist:** {self.current['artist']}\n"
+                f"🌐 **Track Lang:** {self.current.get('language', 'General')} • **Auto-Next Lang:** {self.language}"
+            ),
             color=0x10B981,
         )
         modes = []
@@ -309,12 +378,14 @@ class GuildPlayer:
         if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
             return
 
+        self._stopped_manually = False
+
         if add_current_to_history and self.current:
             if not self.history or self.history[-1].get("id") != self.current.get("id"):
                 self.history.append(self.current)
 
         self.current = song
-        self._skip_votes_or_manual = True
+        self._skip_flag = True
 
         if vc.is_playing() or vc.is_paused():
             vc.stop()
@@ -328,15 +399,14 @@ class GuildPlayer:
         def after_playback(error: Optional[Exception]) -> None:
             if error:
                 print(f"Playback error: {error}")
-            fut = bot.loop.create_task(self._on_track_end())
-            _ = fut
+            bot.loop.create_task(self._on_track_end())
 
-        self._skip_votes_or_manual = False
+        self._skip_flag = False
         vc.play(source, after=after_playback)
         await self.send_or_update_panel()
 
     async def _on_track_end(self) -> None:
-        if self._skip_votes_or_manual:
+        if self._skip_flag or self._stopped_manually:
             return
         if self.repeat and self.current:
             await self.play_song(self.current, add_current_to_history=False)
@@ -344,6 +414,9 @@ class GuildPlayer:
         await self.play_next()
 
     async def play_next(self) -> None:
+        if self._stopped_manually:
+            return
+
         if self.queue:
             if self.shuffle:
                 idx = random.randrange(len(self.queue))
@@ -353,11 +426,14 @@ class GuildPlayer:
             await self.play_song(next_song, add_current_to_history=True)
             return
 
-        # Auto-pick related track when queue is empty
         base_song = self.current or (self.history[-1] if self.history else None)
         if base_song:
-            related = await saavn.get_related_songs(base_song, limit=6)
-            seen_ids = {base_song.get("id")} | {h.get("id") for h in self.history[-5:]}
+            related = await saavn.get_related_songs_by_language(
+                song=base_song,
+                language=self.language,
+                limit=8,
+            )
+            seen_ids = {base_song.get("id")} | {h.get("id") for h in self.history[-6:]}
             fresh = [r for r in related if r.get("id") not in seen_ids]
             pool = fresh or related
             if pool:
@@ -376,6 +452,22 @@ class GuildPlayer:
             self.queue.insert(0, self.current)
         await self.play_song(prev_song, add_current_to_history=False)
 
+    async def stop_and_disconnect(self) -> None:
+        self._stopped_manually = True
+        self._skip_flag = True
+        self.queue.clear()
+        self.history.clear()
+        self.current = None
+
+        vc = self.guild.voice_client
+        if isinstance(vc, discord.VoiceClient):
+            if vc.is_playing() or vc.is_paused():
+                vc.stop()
+            if vc.is_connected():
+                await vc.disconnect(force=True)
+
+        await self.send_or_update_panel()
+
 
 players: Dict[int, GuildPlayer] = {}
 
@@ -390,10 +482,10 @@ def get_player(guild: discord.Guild, channel: discord.abc.Messageable) -> GuildP
     return player
 
 
-class SearchSongModal(ui.Modal, title="🔍 Search Song on JioSaavn"):
+class SearchSongModal(ui.Modal, title="🔍 Search Song"):
     query_input = ui.TextInput(
         label="Song Name",
-        placeholder="பாட்டோட பேரை டைப் பண்ணி Submit பண்ணுங்க...",
+        placeholder="பாட்டுப் பேரை டைப் பண்ணி Submit பண்ணுங்க...",
         required=True,
         max_length=120,
     )
@@ -405,17 +497,17 @@ class SearchSongModal(ui.Modal, title="🔍 Search Song on JioSaavn"):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         query = self.query_input.value.strip()
-        results = await saavn.search_songs(query=query, language=self.player.language, limit=8)
+        results = await saavn.search_by_name(query=query, limit=10)
         if not results:
             await interaction.followup.send(
-                f"❌ **{self.player.language}** மொழியில் `{query}` தொடர்பான பாடல்கள் கிடைக்கவில்லை.",
+                f"❌ `{query}` என்ற பெயரில் பாடல்கள் எதுவும் கிடைக்கவில்லை.",
                 ephemeral=True,
             )
             return
 
         select_view = SearchResultsView(self.player, results)
         await interaction.followup.send(
-            f"🎧 **{self.player.language}** Search Results for **{query}** — கீழே உள்ள மெனுவுல பாட்டைத் தேர்ந்தெடுங்க:",
+            f"🎧 Search Results for **{query}** — கீழே உள்ள மெனுவுல பாட்டைத் தேர்ந்தெடுங்க:",
             view=select_view,
             ephemeral=True,
         )
@@ -494,6 +586,12 @@ class PlayerControlView(ui.View):
         await interaction.response.defer()
         await self.player.play_next()
 
+    @ui.button(label="⏹️ Stop", style=discord.ButtonStyle.danger, row=0)
+    async def stop_btn(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True)
+        await self.player.stop_and_disconnect()
+        await interaction.followup.send("⏹️ Stopped playback and disconnected from voice channel.", ephemeral=True)
+
     @ui.button(label="🔀 Shuffle", style=discord.ButtonStyle.secondary, row=1)
     async def shuffle_btn(self, interaction: discord.Interaction, button: ui.Button) -> None:
         self.player.shuffle = not self.player.shuffle
@@ -539,8 +637,8 @@ async def on_ready() -> None:
         print(f"⚠️ Slash sync warning: {exc}")
 
 
-@bot.tree.command(name="play", description="Select language, auto-join your voice channel, and open music search")
-@app_commands.describe(language="Song language (e.g., Tamil, Hindi, English)")
+@bot.tree.command(name="play", description="Set auto-next language, join your voice channel, and open search")
+@app_commands.describe(language="Language for auto-played related next songs (e.g., Tamil, Hindi, English)")
 async def play_cmd(interaction: discord.Interaction, language: str = "Tamil") -> None:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message("⚠️ இந்தக் கமெண்ட் சர்வரில் மட்டுமே வேலை செய்யும்.", ephemeral=True)
@@ -566,12 +664,13 @@ async def play_cmd(interaction: discord.Interaction, language: str = "Tamil") ->
 
     player = get_player(interaction.guild, interaction.channel)
     player.language = language.strip().title() or "Tamil"
+    player._stopped_manually = False
 
     search_embed = discord.Embed(
-        title=f"🎧 Search & Control Panel ({player.language})",
+        title=f"🎧 Search & Control Panel (Auto-Next: {player.language})",
         description=(
             f"🔊 Joined **{target_vc.mention}**!\n"
-            f"கீழே உள்ள **🔍 Search** பட்டனைக் கிளிக் செய்து பாட்டின் பெயரை டைப் பண்ணி Submit செய்யுங்கள்."
+            f"**🔍 Search** அழுத்தி எந்தப் பாட்டுப் பேரையும் தேடுங்க; அடுத்த பாட்டு தானாக வரும்போது **{player.language}** மொழியில் வரும்."
         ),
         color=0xDC2626,
     )
@@ -620,6 +719,7 @@ async def playlist_cmd(interaction: discord.Interaction, playlist: app_commands.
             await target_vc.connect()
 
         player = get_player(interaction.guild, interaction.channel)
+        player._stopped_manually = False
         first_song = songs[0]
         player.queue = songs[1:].copy()
         await interaction.followup.send(
