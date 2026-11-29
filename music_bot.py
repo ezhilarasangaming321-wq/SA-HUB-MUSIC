@@ -15,8 +15,13 @@ from discord.ext import commands
 TOKEN = os.getenv("MUSIC_DISCORD_TOKEN") or os.getenv("DISCORD")
 MUSIC_LOGS_CHANNEL_NAME = "│⬣・music"
 SAAVN_API_BASE = os.getenv("SAAVN_API_URL", "https://musicapi-le65.onrender.com")
-FFMPEG_BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-FFMPEG_OPTIONS = "-vn"
+FFMPEG_BEFORE_OPTIONS = (
+    "-nostdin "
+    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
+    '-user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36" '
+    '-headers "Referer: https://www.jiosaavn.com/\\r\\nOrigin: https://www.jiosaavn.com"'
+)
+FFMPEG_OPTIONS = "-vn -af volume=1.0"
 # ==========================================
 
 intents = discord.Intents.default()
@@ -315,22 +320,25 @@ class GuildPlayer:
         self.panel_message: Optional[discord.Message] = None
         self._skip_flag: bool = False
         self._stopped_manually: bool = False
+        self._consecutive_failures: int = 0
+        self._last_error_msg: str = ""
 
     def build_embed(self) -> discord.Embed:
         if not self.current:
-            status_text = (
-                "⏹️ Player நிறுத்தப்பட்டு Voice Channel-லிருந்து Disconnect ஆகிவிட்டது."
-                if self._stopped_manually
-                else (
+            if self._stopped_manually:
+                desc = "⏹️ Player நிறுத்தப்பட்டு Voice Channel-லிருந்து Disconnect ஆகிவிட்டது."
+                color = 0xEF4444
+            elif self._last_error_msg:
+                desc = f"⚠️ {self._last_error_msg}"
+                color = 0xF59E0B
+            else:
+                desc = (
                     f"Auto-play Language: **{self.language}**\n"
                     "கீழே உள்ள **🔍 Search** பட்டன் மூலம் எந்தப் பாட்டுப் பேரையும் தேடி பிளே செய்யுங்கள்!"
                 )
-            )
-            return discord.Embed(
-                title="🎵 SA Music Player",
-                description=status_text,
-                color=0xEF4444 if self._stopped_manually else 0x3B82F6,
-            )
+                color = 0x3B82F6
+            return discord.Embed(title="🎵 SA Music Player", description=desc, color=color)
+
         embed = discord.Embed(
             title="🎶 Now Playing",
             description=(
@@ -363,12 +371,19 @@ class GuildPlayer:
                 pass
         self.panel_message = await target.send(embed=embed, view=view)
 
-    async def play_song(self, song: Dict[str, Any], add_current_to_history: bool = True) -> None:
+    async def play_song(
+        self,
+        song: Dict[str, Any],
+        add_current_to_history: bool = True,
+        allow_auto_skip_on_fail: bool = True,
+    ) -> None:
         vc = self.guild.voice_client
         if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+            print("[AUDIO] Voice client not connected.")
             return
 
         self._stopped_manually = False
+        self._last_error_msg = ""
 
         if add_current_to_history and self.current:
             if not self.history or self.history[-1].get("id") != self.current.get("id"):
@@ -380,31 +395,84 @@ class GuildPlayer:
         if vc.is_playing() or vc.is_paused():
             vc.stop()
 
-        source = discord.FFmpegPCMAudio(
-            song["url"],
-            before_options=FFMPEG_BEFORE_OPTIONS,
-            options=FFMPEG_OPTIONS,
-        )
+        print(f"[AUDIO] Starting '{song['title']}' | URL: {song['url']}")
+
+        try:
+            source = discord.FFmpegPCMAudio(
+                song["url"],
+                before_options=FFMPEG_BEFORE_OPTIONS,
+                options=FFMPEG_OPTIONS,
+                stderr=asyncio.subprocess.PIPE if False else None,
+            )
+        except Exception as exc:
+            print(f"[AUDIO] FFmpegPCMAudio creation error: {exc}")
+            self._skip_flag = False
+            self._consecutive_failures += 1
+            self._last_error_msg = f"FFmpeg error: {exc}"
+            await self.send_or_update_panel()
+            return
+
+        started_at = bot.loop.time()
 
         def after_playback(error: Optional[Exception]) -> None:
+            elapsed = bot.loop.time() - started_at
             if error:
-                print(f"Playback error: {error}")
-            bot.loop.create_task(self._on_track_end())
+                print(f"[AUDIO] Playback error after {elapsed:.2f}s: {error}")
+            else:
+                print(f"[AUDIO] Playback ended after {elapsed:.2f}s.")
+            bot.loop.create_task(
+                self._on_track_end(
+                    elapsed=elapsed,
+                    had_error=bool(error),
+                    allow_auto_skip=allow_auto_skip_on_fail,
+                )
+            )
 
         self._skip_flag = False
-        vc.play(source, after=after_playback)
-        await self.send_or_update_panel()
+        try:
+            vc.play(source, after=after_playback)
+            await self.send_or_update_panel()
+        except Exception as exc:
+            print(f"[AUDIO] vc.play failed: {exc}")
+            self._consecutive_failures += 1
+            self._last_error_msg = f"Voice play failed: {exc}"
+            await self.send_or_update_panel()
 
-    async def _on_track_end(self) -> None:
+    async def _on_track_end(
+        self,
+        elapsed: float = 0.0,
+        had_error: bool = False,
+        allow_auto_skip: bool = True,
+    ) -> None:
         if self._skip_flag or self._stopped_manually:
             return
+
+        if had_error or elapsed < 3.0:
+            self._consecutive_failures += 1
+            print(f"[AUDIO] Stream ended early ({elapsed:.2f}s), error={had_error}, fails={self._consecutive_failures}")
+            if not allow_auto_skip or self._consecutive_failures >= 2:
+                self._last_error_msg = (
+                    f"`{self.current['title'] if self.current else 'Track'}` ஸ்ட்ரீமை பிளே செய்ய முடியவில்லை "
+                    f"({elapsed:.1f}s). GitHub Actions log-ல் `[AUDIO]` வரியைப் பார்க்கவும்."
+                )
+                self.current = None
+                await self.send_or_update_panel()
+                return
+        else:
+            self._consecutive_failures = 0
+
         if self.repeat and self.current:
-            await self.play_song(self.current, add_current_to_history=False)
+            await self.play_song(self.current, add_current_to_history=False, allow_auto_skip_on_fail=False)
             return
+
         await self.play_next()
 
     async def play_next(self) -> None:
         if self._stopped_manually:
+            return
+
+        if self._consecutive_failures >= 2:
+            print("[AUDIO] Skipping blocked because consecutive stream failures >= 2.")
             return
 
         if self.queue:
@@ -437,6 +505,7 @@ class GuildPlayer:
     async def play_previous(self) -> None:
         if not self.history:
             return
+        self._consecutive_failures = 0
         prev_song = self.history.pop()
         if self.current:
             self.queue.insert(0, self.current)
@@ -445,6 +514,8 @@ class GuildPlayer:
     async def stop_and_disconnect(self) -> None:
         self._stopped_manually = True
         self._skip_flag = True
+        self._consecutive_failures = 0
+        self._last_error_msg = ""
         self.queue.clear()
         self.history.clear()
         self.current = None
@@ -532,6 +603,7 @@ class SearchResultsSelect(ui.Select):
                 await interaction.response.send_message("⚠️ முதல்ல ஒரு Voice Channel-ல ஜாயின் பண்ணுங்க!", ephemeral=True)
                 return
 
+        self.player._consecutive_failures = 0
         await interaction.response.send_message(f"▶️ Playing **{song['title']}**...", ephemeral=True)
         await self.player.play_song(song, add_current_to_history=True)
 
@@ -573,6 +645,7 @@ class PlayerControlView(ui.View):
 
     @ui.button(label="⏭️ Next", style=discord.ButtonStyle.secondary, row=0)
     async def next_btn(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        self.player._consecutive_failures = 0
         await interaction.response.defer()
         await self.player.play_next()
 
@@ -655,6 +728,8 @@ async def play_cmd(interaction: discord.Interaction, language: str = "Tamil") ->
     player = get_player(interaction.guild, interaction.channel)
     player.language = language.strip().title() or "Tamil"
     player._stopped_manually = False
+    player._consecutive_failures = 0
+    player._last_error_msg = ""
 
     search_embed = discord.Embed(
         title=f"🎧 Search & Control Panel (Auto-Next: {player.language})",
@@ -710,6 +785,8 @@ async def playlist_cmd(interaction: discord.Interaction, playlist: app_commands.
 
         player = get_player(interaction.guild, interaction.channel)
         player._stopped_manually = False
+        player._consecutive_failures = 0
+        player._last_error_msg = ""
         first_song = songs[0]
         player.queue = songs[1:].copy()
         await interaction.followup.send(
