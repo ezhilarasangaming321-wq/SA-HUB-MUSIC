@@ -18,10 +18,10 @@ SAAVN_API_BASE = os.getenv("SAAVN_API_URL", "https://musicapi-le65.onrender.com"
 FFMPEG_BEFORE_OPTIONS = (
     "-nostdin "
     "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
-    '-user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36" '
-    '-headers "Referer: https://www.jiosaavn.com/\\r\\nOrigin: https://www.jiosaavn.com"'
+    '-user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" '
+    '-headers "Referer: https://www.jiosaavn.com/"'
 )
-FFMPEG_OPTIONS = "-vn -af volume=1.0"
+FFMPEG_OPTIONS = "-vn"
 # ==========================================
 
 intents = discord.Intents.default()
@@ -402,7 +402,6 @@ class GuildPlayer:
                 song["url"],
                 before_options=FFMPEG_BEFORE_OPTIONS,
                 options=FFMPEG_OPTIONS,
-                stderr=asyncio.subprocess.PIPE if False else None,
             )
         except Exception as exc:
             print(f"[AUDIO] FFmpegPCMAudio creation error: {exc}")
