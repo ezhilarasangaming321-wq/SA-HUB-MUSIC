@@ -1,0 +1,33 @@
+name: Run SA Music Bot
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-music-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 320
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies (ffmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Python packages
+        run: |
+          pip install --upgrade pip
+          pip install "discord.py[voice]" PyNaCl aiohttp
+
+      - name: Run Music Bot
+        env:
+          MUSIC_DISCORD_TOKEN: ${{ secrets.MUSIC_DISCORD_TOKEN }}
+        run: python music_bot.py
