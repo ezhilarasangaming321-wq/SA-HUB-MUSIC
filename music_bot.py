@@ -15,12 +15,7 @@ from discord.ext import commands
 TOKEN = os.getenv("MUSIC_DISCORD_TOKEN") or os.getenv("DISCORD")
 MUSIC_LOGS_CHANNEL_NAME = "│⬣・music"
 SAAVN_API_BASE = os.getenv("SAAVN_API_URL", "https://musicapi-le65.onrender.com")
-FFMPEG_BEFORE_OPTIONS = (
-    "-nostdin "
-    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
-    '-user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" '
-    '-headers "Referer: https://www.jiosaavn.com/"'
-)
+FFMPEG_BEFORE_OPTIONS = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 FFMPEG_OPTIONS = "-vn"
 # ==========================================
 
@@ -153,7 +148,6 @@ class JioSaavnClient:
         return []
 
     async def search_by_name(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
-        """Searches purely by entered song name without strict language filtering."""
         clean_query = query.strip()
         if not clean_query:
             return []
@@ -175,7 +169,6 @@ class JioSaavnClient:
     async def get_related_songs_by_language(
         self, song: Dict[str, Any], language: str = "Tamil", limit: int = 8
     ) -> List[Dict[str, Any]]:
-        """Finds related next tracks matching the selected language."""
         target_lang = (language or song.get("language") or "Tamil").strip()
         song_id = song.get("id")
         candidates: List[Dict[str, Any]] = []
@@ -214,8 +207,6 @@ saavn = JioSaavnClient()
 
 
 class UserPlaylistStorage:
-    """Stores per-user liked songs in `│⬣・music` as `<username>-<count>.json`."""
-
     @staticmethod
     def get_music_channel(guild: Optional[discord.Guild]) -> Optional[discord.TextChannel]:
         if not guild:
