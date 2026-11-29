@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import os
@@ -13,7 +14,7 @@ from discord.ext import commands
 # ================= CONFIG =================
 TOKEN = os.getenv("MUSIC_DISCORD_TOKEN") or os.getenv("DISCORD")
 MUSIC_LOGS_CHANNEL_NAME = "│⬣・music"
-SAAVN_API_BASE = "https://saavn.dev/api"
+SAAVN_API_BASE = os.getenv("SAAVN_API_URL", "https://musicapi-le65.onrender.com")
 FFMPEG_BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 FFMPEG_OPTIONS = "-vn"
 # ==========================================
@@ -35,12 +36,16 @@ def pick_best_stream_url(track_data: Dict[str, Any]) -> Optional[str]:
     if isinstance(urls, list) and urls:
         for preferred in ("320kbps", "160kbps", "96kbps", "48kbps"):
             for item in urls:
-                if isinstance(item, dict) and item.get("quality") == preferred and item.get("url"):
-                    return item["url"]
+                if isinstance(item, dict) and item.get("quality") == preferred:
+                    u = item.get("url") or item.get("link")
+                    if u:
+                        return u
         for item in reversed(urls):
-            if isinstance(item, dict) and item.get("url"):
-                return item["url"]
-            if isinstance(item, str) and item.startswith("http"):
+            if isinstance(item, dict):
+                u = item.get("url") or item.get("link")
+                if u:
+                    return u
+            elif isinstance(item, str) and item.startswith("http"):
                 return item
     return track_data.get("url") or track_data.get("stream_url")
 
@@ -49,9 +54,11 @@ def pick_cover_image(track_data: Dict[str, Any]) -> Optional[str]:
     imgs = track_data.get("image") or []
     if isinstance(imgs, list) and imgs:
         for item in reversed(imgs):
-            if isinstance(item, dict) and item.get("url"):
-                return item["url"]
-            if isinstance(item, str) and item.startswith("http"):
+            if isinstance(item, dict):
+                u = item.get("url") or item.get("link")
+                if u:
+                    return u
+            elif isinstance(item, str) and item.startswith("http"):
                 return item
     return None
 
@@ -65,12 +72,14 @@ def pick_artists(track_data: Dict[str, Any]) -> str:
             return ", ".join(names)
     if isinstance(track_data.get("primaryArtists"), str) and track_data["primaryArtists"]:
         return track_data["primaryArtists"]
+    if isinstance(track_data.get("primary_artists"), str) and track_data["primary_artists"]:
+        return track_data["primary_artists"]
     if isinstance(track_data.get("subtitle"), str) and track_data["subtitle"]:
         return track_data["subtitle"]
     return "Unknown Artist"
 
 
-def normalize_song(raw: Dict[str, Any], default_language: str = "Tamil") -> Optional[Dict[str, Any]]:
+def normalize_song(raw: Dict[str, Any], default_language: str = "General") -> Optional[Dict[str, Any]]:
     stream_url = pick_best_stream_url(raw)
     if not stream_url:
         return None
@@ -91,11 +100,6 @@ def normalize_song(raw: Dict[str, Any], default_language: str = "Tamil") -> Opti
 class JioSaavnClient:
     def __init__(self, base_url: str = SAAVN_API_BASE):
         self.base_url = base_url.rstrip("/")
-        self.alt_bases = [
-            self.base_url,
-            "https://jiosaavn-api-privatecvc2.vercel.app",
-            "https://saavn.me",
-        ]
 
     def _extract_raw_items(self, payload: Any) -> List[Dict[str, Any]]:
         if not isinstance(payload, dict):
@@ -117,26 +121,30 @@ class JioSaavnClient:
                 return [x for x in val if isinstance(x, dict)]
         return []
 
-    async def _fetch_from_endpoints(self, paths_and_params: List[tuple[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
-        timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            for base in self.alt_bases:
-                b = base.rstrip("/")
-                for path, params in paths_and_params:
-                    clean_path = path if path.startswith("/") else f"/{path}"
-                    url = f"{b}{clean_path}"
-                    if b.endswith("/api") and clean_path.startswith("/api/"):
-                        url = f"{b}{clean_path[4:]}"
-                    try:
-                        async with session.get(url, params=params) as resp:
-                            if resp.status != 200:
-                                continue
-                            data = await resp.json(content_type=None)
-                            items = self._extract_raw_items(data)
-                            if items:
-                                return items
-                    except Exception:
-                        continue
+    async def _request_songs(self, query: str, limit: int = 15) -> List[Dict[str, Any]]:
+        timeout = aiohttp.ClientTimeout(total=25)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json, text/plain, */*",
+        }
+        url = f"{self.base_url}/api/search/songs"
+        params = {"query": query, "limit": limit}
+
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for attempt in range(2):
+                try:
+                    async with session.get(url, params=params) as resp:
+                        if resp.status != 200:
+                            print(f"[SAAVN] HTTP {resp.status} for query={query!r} (attempt {attempt + 1})")
+                            await asyncio.sleep(1.5)
+                            continue
+                        data = await resp.json(content_type=None)
+                        items = self._extract_raw_items(data)
+                        print(f"[SAAVN] query={query!r} -> {len(items)} items")
+                        return items
+                except Exception as exc:
+                    print(f"[SAAVN] error for query={query!r} (attempt {attempt + 1}): {exc}")
+                    await asyncio.sleep(1.5)
         return []
 
     async def search_by_name(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
@@ -145,15 +153,10 @@ class JioSaavnClient:
         if not clean_query:
             return []
 
-        attempts = [
-            ("/api/search/songs", {"query": clean_query, "limit": limit * 2}),
-            ("/search/songs", {"query": clean_query, "limit": limit * 2}),
-            ("/result.php", {"q": clean_query, "_format": "json", "n": limit * 2}),
-        ]
-        raw_list = await self._fetch_from_endpoints(attempts)
-
+        raw_list = await self._request_songs(clean_query, limit=max(limit * 2, 15))
         results: List[Dict[str, Any]] = []
         seen_urls = set()
+
         for item in raw_list:
             song = normalize_song(item, default_language="General")
             if not song or song["url"] in seen_urls:
@@ -172,16 +175,6 @@ class JioSaavnClient:
         song_id = song.get("id")
         candidates: List[Dict[str, Any]] = []
 
-        if song_id:
-            sugg_raw = await self._fetch_from_endpoints([
-                (f"/api/songs/{song_id}/suggestions", {"limit": limit * 2}),
-                (f"/songs/{song_id}/suggestions", {"limit": limit * 2}),
-            ])
-            for item in sugg_raw:
-                s = normalize_song(item, default_language=target_lang)
-                if s and s["id"] != song_id:
-                    candidates.append(s)
-
         lang_queries = [
             f"{target_lang} hits",
             f"{target_lang} melody",
@@ -191,10 +184,7 @@ class JioSaavnClient:
         for q in lang_queries:
             if not q.strip():
                 continue
-            raw_list = await self._fetch_from_endpoints([
-                ("/api/search/songs", {"query": q.strip(), "limit": limit * 2}),
-                ("/search/songs", {"query": q.strip(), "limit": limit * 2}),
-            ])
+            raw_list = await self._request_songs(q.strip(), limit=limit * 2)
             for item in raw_list:
                 s = normalize_song(item, default_language=target_lang)
                 if not s or s["id"] == song_id:
